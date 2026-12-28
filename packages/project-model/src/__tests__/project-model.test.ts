@@ -90,4 +90,18 @@ describe('project-model', () => {
       expect(resOld.value.warnings.some((i) => i.path === 'manifest.formatVersion')).toBe(true);
     }
   });
+
+  it('validates nested rotation, scale, 2D size, scripts and shader params (regression: review 2)', () => {
+    const p1 = createP0SampleProject();
+    p1.objects3D[0]!.transform.scale.x = 0;
+    expect(validateProject(p1).ok).toBe(false);
+
+    const p2 = createP0SampleProject();
+    p2.nodes2D[0]!.transform.width = -10;
+    expect(validateProject(p2).ok).toBe(false);
+
+    const p3 = createP0SampleProject();
+    p3.effects[0]!.params[1]!.value = Number.NaN;
+    expect(validateProject(p3).ok).toBe(false);
+  });
 });

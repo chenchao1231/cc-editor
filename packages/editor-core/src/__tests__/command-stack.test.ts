@@ -7,7 +7,8 @@ import {
   Transform3DCommand,
   UpdateMaterialCommand,
   UpdateObjectMetaCommand,
-  UpdateScriptSourceCommand
+  UpdateScriptSourceCommand,
+  UpdateSyncPositionCommand
 } from '@cc-editor/editor-core';
 
 describe('editor-core CommandStack', () => {
@@ -192,5 +193,40 @@ describe('editor-core CommandStack', () => {
 
     stack.undo(doc);
     expect(doc.scripts.find((s) => s.kind === 'editor')!.code).toBe(before);
+  });
+
+  it('keeps dirty=true when undo stack evicts commands past capacity (regression: review 2 #5)', () => {
+    const doc = createP0SampleProject();
+    const stack = new CommandStack(2);
+    const objA = doc.objects3D[0]!;
+
+    stack.execute(doc, new UpdateObjectMetaCommand(objA.id, { name: objA.name, floorId: objA.floorId }, { name: 'one', floorId: objA.floorId }));
+    stack.execute(doc, new UpdateObjectMetaCommand(objA.id, { name: 'one', floorId: objA.floorId }, { name: 'two', floorId: objA.floorId }));
+    stack.execute(doc, new UpdateObjectMetaCommand(objA.id, { name: 'two', floorId: objA.floorId }, { name: 'three', floorId: objA.floorId }));
+
+    // Undo all 2 remaining entries -> object still has name 'one' != initial saved state!
+    stack.undo(doc);
+    stack.undo(doc);
+    expect(objA.name).toBe('one');
+    expect(stack.getSummary().dirty).toBe(true);
+  });
+
+  it('tracks syncPositionEnabled via UpdateSyncPositionCommand cleanly (regression: review 2 #5)', () => {
+    const doc = createP0SampleProject();
+    const stack = new CommandStack();
+    const objA = doc.objects3D[0]!;
+
+    expect(doc.settings.syncPositionEnabled).toBe(false);
+    stack.execute(doc, new UpdateSyncPositionCommand(false, true));
+    expect(doc.settings.syncPositionEnabled).toBe(true);
+
+    stack.execute(doc, new UpdateObjectMetaCommand(objA.id, { name: objA.name, floorId: objA.floorId }, { name: 'moved', floorId: objA.floorId }));
+    stack.undo(doc); // Undo ONLY the rename; syncPositionEnabled is STILL true -> MUST stay dirty!
+    expect(doc.settings.syncPositionEnabled).toBe(true);
+    expect(stack.getSummary().dirty).toBe(true);
+
+    stack.undo(doc); // Now undo syncPositionEnabled -> back to clean!
+    expect(doc.settings.syncPositionEnabled).toBe(false);
+    expect(stack.getSummary().dirty).toBe(false);
   });
 });

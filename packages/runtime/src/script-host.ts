@@ -4,10 +4,11 @@ import {
   BatchCommand,
   CommandStack,
   UpdateObjectMetaCommand,
+  validateAddDeviceInput,
   type AddDeviceInput,
   type Command
 } from '@cc-editor/editor-core';
-import type { ProjectDocument } from '@cc-editor/project-model';
+import { validateProjectDetailed, type ProjectDocument } from '@cc-editor/project-model';
 
 export interface EditorScriptResult {
   commandCount: number;
@@ -25,10 +26,11 @@ function deepFreeze<T>(obj: T): T {
 }
 
 /**
- * Executes an Editor Script against a command-backed API.
- * - ctx.project is a deep-cloned, recursively frozen READ-ONLY snapshot so direct mutation
- *   attempts throw immediately and can NEVER corrupt the live ProjectDocument!
- * - All persistent mutations go through pendingCommands and commit atomically as ONE BatchCommand.
+ * Executes an Editor Script with 3-layer safety:
+ * 1. ctx.project is a deep-cloned, recursively frozen READ-ONLY snapshot.
+ * 2. ctx.addDevice validates every required field (no missing x/z, no invalid floorId fallback).
+ * 3. Before committing to the real document, the entire batch executes on a working copy and
+ *    passes full validateProjectDetailed() — any single invalid result aborts the whole batch!
  */
 export function runEditorScript(
   code: string,
@@ -47,12 +49,13 @@ export function runEditorScript(
   const ctx = {
     project: readOnlySnapshot,
     addDevice(input: AddDeviceInput) {
-      if (!input || typeof input !== 'object' || !input.businessId || !input.floorId) {
-        throw new Error('addDevice 需要有效的 businessId 和 floorId');
-      }
+      validateAddDeviceInput(readOnlySnapshot, input);
       pendingCommands.push(new AddDevicePairCommand(readOnlySnapshot, input));
     },
     updateDeviceName(objectId: string, name: string) {
+      if (!name || typeof name !== 'string' || !name.trim()) {
+        throw new Error(`updateDeviceName (${String(objectId)}) 需要非空字符串 name`);
+      }
       const target = readOnlySnapshot.objects3D.find((o) => o.id === objectId);
       if (!target) {
         logs.push(`[warn] 未找到设备对象: ${objectId}`);
@@ -81,6 +84,20 @@ export function runEditorScript(
 
   if (pendingCommands.length > 0) {
     const batch = new BatchCommand(`脚本: ${scriptName} (${pendingCommands.length} 项)`, pendingCommands);
+
+    // Pre-flight validation on an isolated working copy BEFORE mutating the real project!
+    const workingCopy = deepClone(doc);
+    try {
+      batch.execute(workingCopy);
+    } catch (e) {
+      return err(`[${scriptName}] 批量校验执行失败（整批未提交）: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    const check = validateProjectDetailed(workingCopy);
+    if (!check.ok) {
+      const detail = check.error.map((i) => `${i.path}: ${i.message}`).join('; ');
+      return err(`[${scriptName}] 工程校验未通过（整批未提交）: ${detail}`);
+    }
+
     try {
       commandStack.execute(doc, batch);
     } catch (e) {

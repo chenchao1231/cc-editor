@@ -23,11 +23,18 @@ import java.util.UUID;
 public class ProjectService {
     private final ProjectRepository repository;
     private final FileStorageService storage;
+    private final ProjectSnapshotValidator validator;
     private final JsonMapper jsonMapper;
 
-    public ProjectService(ProjectRepository repository, FileStorageService storage, JsonMapper jsonMapper) {
+    public ProjectService(
+            ProjectRepository repository,
+            FileStorageService storage,
+            ProjectSnapshotValidator validator,
+            JsonMapper jsonMapper
+    ) {
         this.repository = repository;
         this.storage = storage;
+        this.validator = validator;
         this.jsonMapper = jsonMapper;
     }
 
@@ -75,18 +82,26 @@ public class ProjectService {
         Instant now = Instant.now();
         int initialRevision = 1;
         ObjectNode normalized = (ObjectNode) req.snapshot().deepCopy();
-        normalized.put("id", id);
-        if (req.name() != null && !req.name().isBlank()) {
-            normalized.put("name", req.name());
-        }
-        String formatVersion = updateManifestMetadata(normalized, initialRevision, now);
-        String json = jsonMapper.writeValueAsString(normalized);
+        String name = (req.name() == null || req.name().isBlank())
+                ? normalized.path("name").asString(id)
+                : req.name();
+        String desc = req.description() == null ? normalized.path("description").asString("") : req.description();
 
+        // Normalize metadata so DB columns and JSON snapshot are ALWAYS 100% consistent
+        normalized.put("id", id);
+        normalized.put("name", name);
+        normalized.put("description", desc);
+        String formatVersion = updateManifestMetadata(normalized, initialRevision, now);
+
+        // Validate full snapshot BEFORE writing to disk or DB
+        validator.validate(normalized);
+
+        String json = jsonMapper.writeValueAsString(normalized);
         FileStorageService.StoredFile stored = storage.writeProjectSnapshot(id, initialRevision, json);
         cleanupFileOnRollback(stored.relativePath());
 
         try {
-            repository.insertProject(id, req.name(), req.description(), initialRevision, formatVersion, stored.relativePath(), now);
+            repository.insertProject(id, name, desc, initialRevision, formatVersion, stored.relativePath(), now);
             repository.insertVersion(id, initialRevision, formatVersion, stored.relativePath(), stored.sha256(), "p0-user", now);
             repository.replaceAssetRefs(id, initialRevision, extractLockedAssets(normalized));
         } catch (DuplicateKeyException e) {
@@ -94,10 +109,7 @@ public class ProjectService {
             throw new ApiException(HttpStatus.CONFLICT, "Project already exists: " + id);
         }
 
-        return new ProjectDetailDto(
-                id, req.name(), req.description() == null ? "" : req.description(),
-                initialRevision, formatVersion, now, normalized
-        );
+        return new ProjectDetailDto(id, name, desc, initialRevision, formatVersion, now, normalized);
     }
 
     @Transactional
@@ -118,16 +130,23 @@ public class ProjectService {
         Instant now = Instant.now();
         int nextRevision = existing.currentRevision() + 1;
         ObjectNode normalized = (ObjectNode) req.snapshot().deepCopy();
+        String name = (req.name() == null || req.name().isBlank()) ? existing.name() : req.name();
+        String desc = req.description() == null ? existing.description() : req.description();
+
+        // Normalize metadata so DB columns and JSON snapshot are ALWAYS 100% consistent
         normalized.put("id", id);
+        normalized.put("name", name);
+        normalized.put("description", desc);
         String formatVersion = updateManifestMetadata(normalized, nextRevision, now);
+
+        // Validate full snapshot BEFORE writing to disk or DB
+        validator.validate(normalized);
+
         String json = jsonMapper.writeValueAsString(normalized);
 
         // Write to an immutable unique path; concurrent losers NEVER touch the winner's file.
         FileStorageService.StoredFile stored = storage.writeProjectSnapshot(id, nextRevision, json);
         cleanupFileOnRollback(stored.relativePath());
-
-        String name = (req.name() == null || req.name().isBlank()) ? existing.name() : req.name();
-        String desc = req.description() == null ? existing.description() : req.description();
 
         int updated = repository.updateProjectRevision(
                 id, name, desc, req.expectedRevision(), nextRevision, formatVersion, stored.relativePath(), now

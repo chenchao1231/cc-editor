@@ -268,6 +268,30 @@ export class Scene3DEngine {
     }
   }
 
+  /**
+   * Fully tears down and recreates all floor & device Three.js objects from the clean design snapshot.
+   * Guarantees even direct raw Object3D mutations made by runtime scripts (e.g. child.visible = false,
+   * ad-hoc meshes, userData tweaks) are completely reverted when exiting Preview mode!
+   */
+  public rebuildFromProject(doc: ProjectDocument): void {
+    this.transform.detach();
+    this.clearAllTemporaryState();
+    for (const entry of this.deviceEntries.values()) {
+      entry.group.parent?.remove(entry.group);
+      this.disposeDeviceEntry(entry);
+    }
+    this.deviceEntries.clear();
+    this.businessIdToObjectId.clear();
+
+    for (const grp of this.floorGroups.values()) {
+      this.scene.remove(grp);
+      this.disposeObject3D(grp);
+    }
+    this.floorGroups.clear();
+
+    this.syncProject(doc);
+  }
+
   public syncProject(doc: ProjectDocument): void {
     // Store primary GLSL effect spec
     const shaderEffect = doc.effects.find((e) => e.type === 'custom-glsl') ?? null;

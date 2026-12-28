@@ -58,18 +58,21 @@ class ProjectPersistenceDualDbTest {
 
     @Test
     void persistsRevisionsRejectsStaleWritesAndExportsCcProjectZip() throws Exception {
-        JsonNode initial = sampleJson("proj-p0-test", "initial");
+        JsonNode initial = sampleJson("proj-p0-test", "initial", "0.1.0");
 
         ProjectDetailDto created = projectService.createProject(
                 new CreateProjectRequest("proj-p0-test", "P0 验证工程", "dual-db test", initial)
         );
         assertThat(created.currentRevision()).isEqualTo(1);
+        assertThat(created.snapshot().path("name").asString()).isEqualTo("P0 验证工程");
 
         ProjectDetailDto saved = projectService.saveProject(
                 "proj-p0-test",
                 new SaveProjectRequest("P0 验证工程 v2", "updated", 1, initial)
         );
         assertThat(saved.currentRevision()).isEqualTo(2);
+        assertThat(saved.snapshot().path("name").asString()).isEqualTo("P0 验证工程 v2");
+        assertThat(saved.snapshot().path("description").asString()).isEqualTo("updated");
 
         assertThatThrownBy(() -> projectService.saveProject(
                 "proj-p0-test",
@@ -82,6 +85,7 @@ class ProjectPersistenceDualDbTest {
         ProjectDetailDto reloaded = projectService.getProject("proj-p0-test");
         assertThat(reloaded.currentRevision()).isEqualTo(2);
         assertThat(reloaded.snapshot().path("objects3D")).hasSize(3);
+        assertThat(reloaded.snapshot().path("name").asString()).isEqualTo("P0 验证工程 v2");
         assertThat(projectService.listVersions("proj-p0-test")).hasSize(2);
 
         byte[] zipBytes = packageService.exportCcProjectZip("proj-p0-test");
@@ -106,10 +110,40 @@ class ProjectPersistenceDualDbTest {
     }
 
     @Test
+    void rejectsInvalidSnapshotFormatsAndMissingFieldsBeforeSaving() {
+        // Newer unsupported formatVersion
+        assertThatThrownBy(() -> projectService.createProject(
+                new CreateProjectRequest("proj-bad-ver", "bad", "", sampleJson("proj-bad-ver", "bad", "0.2.0"))
+        ))
+                .isInstanceOf(ApiException.class)
+                .extracting("status")
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+
+        // Missing settings
+        ObjectNode missingSettings = (ObjectNode) sampleJson("proj-no-settings", "bad", "0.1.0");
+        missingSettings.remove("settings");
+        assertThatThrownBy(() -> projectService.createProject(
+                new CreateProjectRequest("proj-no-settings", "bad", "", missingSettings)
+        ))
+                .isInstanceOf(ApiException.class)
+                .extracting("status")
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+
+        // Missing objects3D[0].transform.position.x
+        ObjectNode missingPosX = (ObjectNode) sampleJson("proj-no-x", "bad", "0.1.0");
+        ((ObjectNode) missingPosX.get("objects3D").get(0).get("transform").get("position")).remove("x");
+        assertThatThrownBy(() -> projectService.createProject(
+                new CreateProjectRequest("proj-no-x", "bad", "", missingPosX)
+        ))
+                .isInstanceOf(ApiException.class)
+                .extracting("status")
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
     void rejectsUnicodeAndTraversalProjectIdsToPreventDirectoryCollision() {
-        JsonNode snap = sampleJson("tmp", "test");
-        for (String badId : List.of("车站甲", "车站乙", "../escape", "a/b", "with space", "")) {
-            if (badId.isEmpty()) continue;
+        JsonNode snap = sampleJson("tmp", "test", "0.1.0");
+        for (String badId : List.of("车站甲", "车站乙", "../escape", "a/b", "with space")) {
             assertThatThrownBy(() -> projectService.createProject(
                     new CreateProjectRequest(badId, badId, "", snap)
             ))
@@ -122,7 +156,7 @@ class ProjectPersistenceDualDbTest {
     @Test
     void concurrentSaveNeverOverwritesWinningSnapshotAndCleansLoserFile() throws Exception {
         String id = "proj-concurrent-h2";
-        projectService.createProject(new CreateProjectRequest(id, "并发测试", "", sampleJson(id, "base")));
+        projectService.createProject(new CreateProjectRequest(id, "并发测试", "", sampleJson(id, "base", "0.1.0")));
 
         CyclicBarrier barrier = new CyclicBarrier(2);
         ExecutorService pool = Executors.newFixedThreadPool(2);
@@ -133,7 +167,6 @@ class ProjectPersistenceDualDbTest {
             String rA = fA.get(15, TimeUnit.SECONDS);
             String rB = fB.get(15, TimeUnit.SECONDS);
 
-            // Exactly one winner and one 409 conflict loser
             List<String> outcomes = List.of(rA, rB);
             assertThat(outcomes.stream().filter(s -> s.startsWith("OK:")).count()).isEqualTo(1);
             assertThat(outcomes.stream().filter(s -> s.equals("CONFLICT")).count()).isEqualTo(1);
@@ -147,9 +180,9 @@ class ProjectPersistenceDualDbTest {
             ProjectDetailDto reloaded = projectService.getProject(id);
             assertThat(reloaded.currentRevision()).isEqualTo(2);
             assertThat(reloaded.name()).isEqualTo(winnerTag);
+            assertThat(reloaded.snapshot().path("name").asString()).isEqualTo(winnerTag);
             assertThat(reloaded.snapshot().path("description").asString()).isEqualTo(winnerTag);
 
-            // Ensure ONLY rev-1 and rev-2 files exist (loser file was cleaned up!)
             Path projectDir = tempDir.resolve("storage").resolve("projects").resolve(id);
             try (var stream = Files.list(projectDir)) {
                 assertThat(stream.count()).isEqualTo(2);
@@ -160,7 +193,7 @@ class ProjectPersistenceDualDbTest {
     }
 
     private String attemptSave(String id, String tag, CyclicBarrier barrier) throws Exception {
-        ObjectNode snap = (ObjectNode) sampleJson(id, tag);
+        ObjectNode snap = (ObjectNode) sampleJson(id, "stale-" + tag, "0.1.0");
         barrier.await(10, TimeUnit.SECONDS);
         try {
             projectService.saveProject(id, new SaveProjectRequest(tag, tag, 1, snap));
@@ -173,40 +206,92 @@ class ProjectPersistenceDualDbTest {
         }
     }
 
-    private JsonNode sampleJson(String id, String tag) {
+    private JsonNode sampleJson(String id, String tag, String formatVersion) {
         return jsonMapper.readTree("""
                 {
                   "id": "%s",
                   "name": "%s",
                   "description": "%s",
                   "manifest": {
-                    "formatVersion": "0.1.0",
+                    "formatVersion": "%s",
                     "runtimeApiVersion": "0.1.0",
                     "scriptApiVersion": "0.1.0",
                     "revision": 1,
                     "lockedAssets": { "asset-device-generic": "1.0.0" }
                   },
+                  "floors": [
+                    {
+                      "id": "floor-f1",
+                      "name": "F1",
+                      "code": "F1",
+                      "elevation": 0,
+                      "widthMeters": 16,
+                      "depthMeters": 10,
+                      "origin2D": { "x": 260, "y": 170 },
+                      "scalePxPerMeter": 24,
+                      "rotationDeg": 0,
+                      "color": "#1e293b"
+                    },
+                    {
+                      "id": "floor-f2",
+                      "name": "F2",
+                      "code": "F2",
+                      "elevation": 4.5,
+                      "widthMeters": 16,
+                      "depthMeters": 10,
+                      "origin2D": { "x": 260, "y": 170 },
+                      "scalePxPerMeter": 24,
+                      "rotationDeg": 0,
+                      "color": "#1e3a5f"
+                    }
+                  ],
                   "objects3D": [
-                    { "id": "obj-a", "businessId": "DEV-A", "floorId": "floor-f1" },
-                    { "id": "obj-b", "businessId": "DEV-B", "floorId": "floor-f2" },
-                    { "id": "obj-c", "businessId": "DEV-C", "floorId": "floor-f1" }
+                    {
+                      "id": "obj-a", "name": "A", "type": "gate", "businessId": "DEV-A", "floorId": "floor-f1",
+                      "parentId": null, "assetId": null, "assetVersion": null, "modelPath": null,
+                      "transform": { "position": { "x": 0, "y": 0.6, "z": 0 }, "rotation": { "x": 0, "y": 0, "z": 0 }, "scale": { "x": 1, "y": 1, "z": 1 } },
+                      "material": { "color": "#38bdf8", "metalness": 0.3, "roughness": 0.4, "emissive": "#000000", "emissiveIntensity": 0, "opacity": 1 },
+                      "properties": {}, "visible": true
+                    },
+                    {
+                      "id": "obj-b", "name": "B", "type": "camera", "businessId": "DEV-B", "floorId": "floor-f2",
+                      "parentId": null, "assetId": null, "assetVersion": null, "modelPath": null,
+                      "transform": { "position": { "x": 0, "y": 5.1, "z": 0 }, "rotation": { "x": 0, "y": 0, "z": 0 }, "scale": { "x": 1, "y": 1, "z": 1 } },
+                      "material": { "color": "#a78bfa", "metalness": 0.3, "roughness": 0.4, "emissive": "#000000", "emissiveIntensity": 0, "opacity": 1 },
+                      "properties": {}, "visible": true
+                    },
+                    {
+                      "id": "obj-c", "name": "C", "type": "sensor", "businessId": "DEV-C", "floorId": "floor-f1",
+                      "parentId": null, "assetId": null, "assetVersion": null, "modelPath": null,
+                      "transform": { "position": { "x": 5, "y": 0.6, "z": 2.5 }, "rotation": { "x": 0, "y": 0, "z": 0 }, "scale": { "x": 1, "y": 1, "z": 1 } },
+                      "material": { "color": "#34d399", "metalness": 0.3, "roughness": 0.4, "emissive": "#000000", "emissiveIntensity": 0, "opacity": 1 },
+                      "properties": {}, "visible": true
+                    }
                   ],
                   "nodes2D": [
-                    { "id": "node-a", "businessId": "DEV-A", "linkedObjectId": "obj-a" }
+                    {
+                      "id": "node-a", "name": "A", "type": "gate", "businessId": "DEV-A", "floorId": "floor-f1", "linkedObjectId": "obj-a",
+                      "transform": { "x": 260, "y": 170, "rotation": 0, "width": 44, "height": 44 }, "iconColor": "#38bdf8", "label": "A", "visible": true
+                    }
                   ],
                   "effects": [
                     {
-                      "id": "effect-alarm-ripple",
-                      "vertexShader": "void main(){}",
-                      "fragmentShader": "void main(){}"
+                      "id": "effect-alarm-ripple", "name": "ripple", "type": "custom-glsl", "enabled": true,
+                      "vertexShader": "void main(){}", "fragmentShader": "void main(){}", "params": []
                     }
                   ],
                   "scripts": [
-                    { "id": "script-editor", "kind": "editor", "code": "// editor batch" },
-                    { "id": "script-runtime", "kind": "runtime", "code": "export default {}" }
+                    { "id": "script-editor", "name": "e", "kind": "editor", "code": "// editor batch", "enabled": true },
+                    { "id": "script-runtime", "name": "r", "kind": "runtime", "code": "export default {}", "enabled": true }
                   ],
-                  "linkageRules": []
+                  "linkageRules": [],
+                  "settings": {
+                    "activeFloorId": "floor-f1",
+                    "syncPositionEnabled": false,
+                    "positionSyncEpsilon": 0.01,
+                    "defaultCamera": { "position": [13, 12, 15], "target": [0, 2.2, 0] }
+                  }
                 }
-                """.formatted(id, tag, tag));
+                """.formatted(id, tag, tag, formatVersion));
     }
 }

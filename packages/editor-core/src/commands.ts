@@ -256,6 +256,29 @@ export class UpdateShaderSourceCommand implements Command {
   }
 }
 
+export class UpdateSyncPositionCommand implements Command {
+  public readonly id = createId('cmd-sync-pos');
+  public readonly label: string;
+  private readonly before: boolean;
+  private readonly after: boolean;
+
+  constructor(before: boolean, after: boolean) {
+    this.before = before;
+    this.after = after;
+    this.label = after ? '开启位置同步' : '关闭位置同步';
+  }
+
+  execute(doc: ProjectDocument): void {
+    doc.settings.syncPositionEnabled = this.after;
+  }
+
+  undo(doc: ProjectDocument): void {
+    doc.settings.syncPositionEnabled = this.before;
+  }
+}
+
+const VALID_DEVICE_KINDS = new Set<DeviceKind>(['camera', 'gate', 'sensor', 'generic']);
+
 export interface AddDeviceInput {
   businessId: string;
   name: string;
@@ -266,6 +289,31 @@ export interface AddDeviceInput {
   color?: string;
 }
 
+export function validateAddDeviceInput(doc: ProjectDocument, input: AddDeviceInput): void {
+  if (!input || typeof input !== 'object') {
+    throw new Error('addDevice 参数必须为对象');
+  }
+  if (!input.businessId || typeof input.businessId !== 'string' || !input.businessId.trim()) {
+    throw new Error('addDevice 需要非空字符串 businessId');
+  }
+  if (!input.name || typeof input.name !== 'string' || !input.name.trim()) {
+    throw new Error(`addDevice (${input.businessId}) 需要非空字符串 name`);
+  }
+  if (!VALID_DEVICE_KINDS.has(input.type)) {
+    throw new Error(`addDevice (${input.businessId}) 无效的设备类型: ${String(input.type)}`);
+  }
+  const floor = doc.floors.find((f) => f.id === input.floorId);
+  if (!floor) {
+    throw new Error(`addDevice (${input.businessId}) 引用了不存在的楼层: ${String(input.floorId)}`);
+  }
+  if (typeof input.x !== 'number' || !Number.isFinite(input.x)) {
+    throw new Error(`addDevice (${input.businessId}) 缺少有效的有限数值坐标 x`);
+  }
+  if (typeof input.z !== 'number' || !Number.isFinite(input.z)) {
+    throw new Error(`addDevice (${input.businessId}) 缺少有效的有限数值坐标 z`);
+  }
+}
+
 export class AddDevicePairCommand implements Command {
   public readonly id = createId('cmd-add-dev');
   public readonly label: string;
@@ -273,7 +321,8 @@ export class AddDevicePairCommand implements Command {
   private readonly node2D: DisplayNode2D;
 
   constructor(doc: ProjectDocument, input: AddDeviceInput) {
-    const floor = doc.floors.find((f) => f.id === input.floorId) ?? doc.floors[0]!;
+    validateAddDeviceInput(doc, input);
+    const floor = doc.floors.find((f) => f.id === input.floorId)!;
     const objId = createId('obj');
     const nodeId = createId('node');
     const color = input.color ?? '#38bdf8';

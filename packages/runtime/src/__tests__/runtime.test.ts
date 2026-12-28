@@ -65,6 +65,57 @@ describe('runtime', () => {
     expect(store.getAlarm('DEV-B')).toBeUndefined();
   });
 
+  it('rejects stale clearAlarm version and isolates tombstones across project resets (regression: review 2 #4)', () => {
+    const store = new RuntimeStateStore();
+    expect(
+      store.setAlarm({
+        businessId: 'DEV-A',
+        level: 'critical',
+        message: 'v10',
+        triggeredAt: '2026-12-28T00:00:10Z',
+        sourceVersion: 10
+      })
+    ).toBe(true);
+
+    // Stale clearAlarm(v9) MUST be rejected and keep alarm active!
+    expect(store.clearAlarm('DEV-A', 9)).toBe(false);
+    expect(store.getAlarm('DEV-A')?.level).toBe('critical');
+
+    // Switching projects resets tombstones (clearAll(true)) -> new project's v1 alarm is accepted!
+    store.clearAll(true);
+    expect(
+      store.setAlarm({
+        businessId: 'DEV-A',
+        level: 'warning',
+        message: 'projB v1',
+        triggeredAt: '2026-12-28T00:00:01Z',
+        sourceVersion: 1
+      })
+    ).toBe(true);
+    expect(store.getAlarm('DEV-A')?.message).toBe('projB v1');
+  });
+
+  it('rejects editor script batch when x coordinate or floorId is invalid (regression: review 2 #2)', () => {
+    const doc = createP0SampleProject();
+    const stack = new CommandStack();
+
+    const missingX = `
+      ctx.addDevice({ businessId: 'DEV-BAD', name: 'Bad', type: 'sensor', floorId: 'floor-f1', z: 1 });
+    `;
+    const r1 = runEditorScript(missingX, doc, stack, 'MissingX');
+    expect(r1.ok).toBe(false);
+    expect(doc.objects3D).toHaveLength(3);
+    expect(stack.getSummary().dirty).toBe(false);
+
+    const badFloor = `
+      ctx.addDevice({ businessId: 'DEV-BAD2', name: 'Bad2', type: 'sensor', floorId: 'floor-999', x: 1, z: 1 });
+    `;
+    const r2 = runEditorScript(badFloor, doc, stack, 'BadFloor');
+    expect(r2.ok).toBe(false);
+    expect(doc.objects3D).toHaveLength(3);
+    expect(stack.getSummary().dirty).toBe(false);
+  });
+
   it('deduplicates circular linkage propagation by (propagationId, handlerKey)', () => {
     const dispatcher = new LinkageDispatcher();
     const pid = dispatcher.createPropagationId();

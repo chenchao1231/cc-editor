@@ -24,6 +24,7 @@ export class CommandStack {
   private baselineToken = 1;
   private currentToken = 1;
   private savedToken = 1;
+  private untrackedDirty = false;
   private previewLocked = false;
   private listeners = new Set<(summary: HistorySummary) => void>();
 
@@ -43,12 +44,14 @@ export class CommandStack {
   }
 
   /**
-   * Marks an external non-undoable change (e.g. direct source sync) as dirtying the document.
+   * Marks an external non-undoable change as dirtying the document until a save commits it.
+   * Prefer proper Command subclasses for all design mutations so Undo restores clean state accurately.
    */
   public markDirty(): number {
     this.assertEditable();
     this.tokenSeq += 1;
     this.currentToken = this.tokenSeq;
+    this.untrackedDirty = true;
     this.emit();
     return this.currentToken;
   }
@@ -60,7 +63,10 @@ export class CommandStack {
     const tokenAfter = this.tokenSeq;
     this.undoStack.push({ command, tokenAfter });
     if (this.undoStack.length > this.maxSize) {
-      this.undoStack.shift();
+      // Shift oldest command out AND advance baselineToken to the state AFTER that evicted command.
+      // Because the pre-eviction state is no longer reachable via Undo, savedToken remains stale if older!
+      const evicted = this.undoStack.shift()!;
+      this.baselineToken = evicted.tokenAfter;
     }
     this.currentToken = tokenAfter;
     this.redoStack = [];
@@ -74,7 +80,6 @@ export class CommandStack {
     if (!entry) return null;
     entry.command.undo(doc);
     this.redoStack.push(entry);
-    // Restore exact token of the previous state (or 1 if stack is empty before any branch)
     const prev = this.undoStack[this.undoStack.length - 1];
     this.currentToken = prev ? prev.tokenAfter : this.baselineToken;
     this.emit();
@@ -94,11 +99,14 @@ export class CommandStack {
 
   /**
    * Marks a SPECIFIC snapshot token as saved.
-   * If the user continued editing while an async save was in flight,
-   * currentToken will differ from savedToken, keeping dirty=true accurately!
+   * If edits continued while an async save was in flight, currentToken !== savedToken keeps dirty=true.
    */
   markSaved(token?: number): void {
-    this.savedToken = token ?? this.currentToken;
+    const resolved = token ?? this.currentToken;
+    this.savedToken = resolved;
+    if (resolved === this.currentToken) {
+      this.untrackedDirty = false;
+    }
     this.emit();
   }
 
@@ -109,6 +117,7 @@ export class CommandStack {
     this.baselineToken = this.tokenSeq;
     this.currentToken = this.tokenSeq;
     this.savedToken = this.currentToken;
+    this.untrackedDirty = false;
     this.emit();
   }
 
@@ -118,7 +127,7 @@ export class CommandStack {
       undoCount: this.undoStack.length,
       redoCount: this.redoStack.length,
       lastAction: top ? top.command.label : null,
-      dirty: this.currentToken !== this.savedToken,
+      dirty: this.untrackedDirty || this.currentToken !== this.savedToken,
       previewLocked: this.previewLocked,
       currentToken: this.currentToken
     };

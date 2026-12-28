@@ -6,9 +6,11 @@ const store = useStudioStore();
 const fragDraft = ref('');
 
 watch(
-  () => store.primaryEffectSnapshot?.fragmentShader,
-  (val) => {
-    if (val && !fragDraft.value) fragDraft.value = val;
+  [() => store.projectId, () => store.primaryEffectSnapshot?.fragmentShader],
+  ([_pid, shader]) => {
+    if (typeof shader === 'string') {
+      fragDraft.value = shader;
+    }
   },
   { immediate: true }
 );

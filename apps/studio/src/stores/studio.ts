@@ -23,6 +23,7 @@ import {
   UpdateScriptSourceCommand,
   UpdateShaderParamCommand,
   UpdateShaderSourceCommand,
+  UpdateSyncPositionCommand,
   type Command,
   type HistorySummary
 } from '@cc-editor/editor-core';
@@ -65,11 +66,30 @@ export interface DeviceSummary {
 
 export type ProjectOrigin = 'server-loaded' | 'sample-unsaved' | 'local-imported';
 
+const LAST_PROJECT_STORAGE_KEY = 'cc-editor:last-project-id';
+
+function readLastProjectId(): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(LAST_PROJECT_STORAGE_KEY) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastProjectId(id: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(LAST_PROJECT_STORAGE_KEY, id);
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
 // Non-reactive engine handles: explicitly kept outside Vue reactive proxies
 let engine3D: Scene3DEngine | null = null;
 let engine2D: Canvas2DEngine | null = null;
 let projectDoc: ProjectDocument = createP0SampleProject();
 let previewBackupDoc: ProjectDocument | null = null;
+let activeSessionId = 1;
 const commandStack = new CommandStack();
 const runtimeState = new RuntimeStateStore();
 const linkage = new LinkageDispatcher();
@@ -355,15 +375,15 @@ export const useStudioStore = defineStore('studio', () => {
   }
 
   function togglePositionSync(): void {
-    if (previewMode.value) {
+    if (previewMode.value || commandStack.isPreviewLocked()) {
       addLog('warn', '预览模式下不可更改工程同步设置');
       return;
     }
-    syncPositionEnabled.value = !syncPositionEnabled.value;
-    projectDoc.settings.syncPositionEnabled = syncPositionEnabled.value;
-    commandStack.markDirty();
+    const next = !projectDoc.settings.syncPositionEnabled;
+    commandStack.execute(projectDoc, new UpdateSyncPositionCommand(projectDoc.settings.syncPositionEnabled, next));
+    syncPositionEnabled.value = next;
     refreshSnapshots();
-    addLog('info', `位置同步已${syncPositionEnabled.value ? '开启' : '关闭'}`);
+    addLog('info', `位置同步已${next ? '开启' : '关闭'}`);
   }
 
   function undo(): void {
@@ -373,6 +393,7 @@ export const useStudioStore = defineStore('studio', () => {
     }
     const cmd = commandStack.undo(projectDoc);
     if (cmd) {
+      syncPositionEnabled.value = projectDoc.settings.syncPositionEnabled;
       syncScriptInputsFromDoc();
       syncEngines();
       addLog('info', `撤销: ${cmd.label}`);
@@ -386,6 +407,7 @@ export const useStudioStore = defineStore('studio', () => {
     }
     const cmd = commandStack.redo(projectDoc);
     if (cmd) {
+      syncPositionEnabled.value = projectDoc.settings.syncPositionEnabled;
       syncScriptInputsFromDoc();
       syncEngines();
       addLog('info', `重做: ${cmd.label}`);
@@ -537,7 +559,6 @@ export const useStudioStore = defineStore('studio', () => {
   function exitPreviewMode(): void {
     scriptRunner?.stop();
     runtimeState.clearAll(false);
-    engine3D?.clearAllTemporaryState();
     engine2D?.clearAllAlarms();
     if (previewBackupDoc) {
       projectDoc = previewBackupDoc;
@@ -548,8 +569,20 @@ export const useStudioStore = defineStore('studio', () => {
     engine3D?.setTransformEnabled(true);
     engine2D?.setEditable(true);
     syncScriptInputsFromDoc();
-    syncEngines();
-    addLog('info', '退出预览模式：所有临时告警着色、GLSL 覆盖与脚本状态已清理，设计态完好无损');
+    syncPositionEnabled.value = projectDoc.settings.syncPositionEnabled;
+    // Full rebuild ensures direct raw Three.js object mutations (e.g. child.visible=false) are reverted!
+    if (engine3D) {
+      engine3D.rebuildFromProject(projectDoc);
+      engine3D.applyFloorFilter(activeFloorFilter.value);
+      engine3D.setSelectedObject(selectedObjectId.value);
+    }
+    const nodeId = selectedObjectId.value
+      ? projectDoc.nodes2D.find((n) => n.linkedObjectId === selectedObjectId.value)?.id ?? null
+      : null;
+    engine2D?.syncProject(projectDoc, activeFloor2D.value);
+    engine2D?.setSelectedNode(nodeId);
+    refreshSnapshots();
+    addLog('info', '退出预览模式：已重建并恢复 3D/2D 渲染对象及设计态，临时效果全部清理');
   }
 
   function triggerAlarm(businessId: string, level: AlarmLevel = 'critical', sourceVersion?: number): void {
@@ -585,7 +618,13 @@ export const useStudioStore = defineStore('studio', () => {
   }
 
   function clearAlarm(businessId: string, sourceVersion?: number): void {
-    runtimeState.clearAlarm(businessId, sourceVersion);
+    const cleared = runtimeState.clearAlarm(businessId, sourceVersion);
+    if (!cleared) {
+      if (sourceVersion !== undefined) {
+        addLog('warn', `已忽略过期乱序解除告警指令: ${businessId} (version=${String(sourceVersion)})`);
+      }
+      return;
+    }
     engine3D?.setAlarmRipple(businessId, false);
     engine3D?.clearTemporaryTint(businessId);
     engine2D?.setAlarmState(businessId, false);
@@ -605,6 +644,8 @@ export const useStudioStore = defineStore('studio', () => {
   }
 
   async function probeBackend(autoLoadExisting = false): Promise<void> {
+    const initialSessionId = activeSessionId;
+    const initialToken = commandStack.getCurrentToken();
     const health = await fetchBackendHealth();
     backendHealth.value = health;
     backendOnline.value = Boolean(health);
@@ -614,13 +655,26 @@ export const useStudioStore = defineStore('studio', () => {
     }
     addLog('info', `已连接后端服务 (${health.mode} / ${health.databaseProduct} ${health.databaseVersion})`);
 
-    // Prevent browser refresh from silently resetting to sample rev=1 and overwriting server data!
+    // Prevent browser refresh from silently resetting to sample rev=1 and overwriting server data,
+    // AND abort auto-load if the user already started editing or switched projects during fetch!
     if (autoLoadExisting && !commandStack.getSummary().dirty) {
       try {
         const list = await listProjectsFromServer();
+        if (
+          activeSessionId !== initialSessionId ||
+          commandStack.getCurrentToken() !== initialToken ||
+          commandStack.getSummary().dirty
+        ) {
+          addLog('info', '检测到启动加载期间已产生本地编辑或切换工程，跳过自动覆盖加载');
+          return;
+        }
         if (list.length > 0) {
-          const preferred = list.find((p) => p.id === 'proj-p0-demo') ?? list[0]!;
-          await loadProjectById(preferred.id);
+          const lastId = readLastProjectId();
+          const preferred =
+            (lastId ? list.find((p) => p.id === lastId) : undefined) ??
+            list.find((p) => p.id === 'proj-p0-demo') ??
+            list[0]!;
+          await loadProjectById(preferred.id, { abortIfDirtyOrSessionChanged: { initialSessionId, initialToken } });
         }
       } catch (e) {
         addLog('warn', `自动加载服务端工程失败: ${e instanceof Error ? e.message : String(e)}`);
@@ -628,13 +682,33 @@ export const useStudioStore = defineStore('studio', () => {
     }
   }
 
-  async function loadProjectById(id: string): Promise<void> {
+  async function loadProjectById(
+    id: string,
+    opts?: { abortIfDirtyOrSessionChanged?: { initialSessionId: number; initialToken: number } }
+  ): Promise<void> {
+    const requestSessionId = activeSessionId;
     const detail = await loadProjectFromServer(id);
     if (!detail) {
-      addLog('warn', `服务器不存在工程: ${id}`);
+      if (activeSessionId === requestSessionId) {
+        addLog('warn', `服务器不存在工程: ${id}`);
+      }
       return;
     }
-    exitPreviewIfActive();
+    if (opts?.abortIfDirtyOrSessionChanged) {
+      const { initialSessionId, initialToken } = opts.abortIfDirtyOrSessionChanged;
+      if (
+        activeSessionId !== initialSessionId ||
+        commandStack.getCurrentToken() !== initialToken ||
+        commandStack.getSummary().dirty
+      ) {
+        addLog('info', `已放弃迟到的自动加载响应 (${detail.id})，保留当前本地编辑`);
+        return;
+      }
+    } else if (activeSessionId !== requestSessionId) {
+      addLog('info', `已忽略过期加载响应 (${detail.id})`);
+      return;
+    }
+
     const validation = deserializeProjectDetailed(JSON.stringify(detail.snapshot));
     if (!validation.ok) {
       addLog('error', `服务端工程校验失败: ${validation.error.map((e) => `${e.path}: ${e.message}`).join('; ')}`);
@@ -643,16 +717,32 @@ export const useStudioStore = defineStore('studio', () => {
     for (const w of validation.value.warnings) {
       addLog('warn', `[工程加载警告] ${w.path}: ${w.message}`);
     }
+
+    // Advance sessionId & wipe previous project's alarm version tombstones!
+    activeSessionId += 1;
+    exitPreviewIfActive();
+    runtimeState.clearAll(true);
+    engine2D?.clearAllAlarms();
+    engine3D?.clearAllTemporaryState();
+
     projectDoc = validation.value.project;
     projectDoc.manifest.revision = detail.currentRevision;
     projectOrigin.value = 'server-loaded';
+    writeLastProjectId(projectDoc.id);
     syncPositionEnabled.value = projectDoc.settings.syncPositionEnabled;
     activeFloorFilter.value = 'all';
     activeFloor2D.value = projectDoc.settings.activeFloorId;
     selectedObjectId.value = null;
     syncScriptInputsFromDoc();
     commandStack.clear();
-    syncEngines();
+    if (engine3D) {
+      engine3D.rebuildFromProject(projectDoc);
+      engine3D.applyFloorFilter(activeFloorFilter.value);
+      engine3D.setSelectedObject(null);
+    }
+    engine2D?.syncProject(projectDoc, activeFloor2D.value);
+    engine2D?.setSelectedNode(null);
+    refreshSnapshots();
     addLog('info', `已从服务器打开工程 ${detail.id} (rev=${detail.currentRevision}, 设备=${projectDoc.objects3D.length})`);
   }
 
@@ -666,24 +756,37 @@ export const useStudioStore = defineStore('studio', () => {
       return;
     }
 
+    const reqSessionId = activeSessionId;
+    const reqProjectId = projectDoc.id;
     const savingToken = commandStack.getCurrentToken();
     const snapshot = commandStack.createDesignSnapshot(projectDoc);
     snapshot.manifest.updatedAt = new Date().toISOString();
 
     try {
-      // Only update an existing server project via PUT if this session actually LOADED it from the server!
       if (projectOrigin.value !== 'server-loaded') {
         const existing = await loadProjectFromServer(snapshot.id);
+        if (reqSessionId !== activeSessionId || reqProjectId !== projectDoc.id) {
+          addLog('warn', `工程已切换，忽略过期保存检查结果 (${reqProjectId})`);
+          return;
+        }
         if (existing) {
           addLog(
             'error',
-            `阻止覆盖：服务器已存在同名工程 ${snapshot.id} (rev=${existing.currentRevision})。请先点击“重开”加载服务器版本，或使用“另存为新工程”。`
+            `阻止覆盖：服务器已存在同名工程 ${snapshot.id} (rev=${existing.currentRevision})。请先点击“重开”加载服务器版本，或使用“另存副本”。`
           );
           return;
         }
         const created = await createProjectOnServer(snapshot);
+        if (reqSessionId !== activeSessionId || reqProjectId !== projectDoc.id) {
+          addLog('warn', `工程 ${created.id} 已在后台创建 (rev=${created.currentRevision})，未修改当前打开的工程`);
+          return;
+        }
         projectDoc.manifest.revision = created.currentRevision;
+        if (previewBackupDoc && previewBackupDoc.id === created.id) {
+          previewBackupDoc.manifest.revision = created.currentRevision;
+        }
         projectOrigin.value = 'server-loaded';
+        writeLastProjectId(created.id);
         commandStack.markSaved(savingToken);
         refreshSnapshots();
         addLog('info', `已在服务器创建工程 ${created.id} (rev=${created.currentRevision})`);
@@ -691,12 +794,21 @@ export const useStudioStore = defineStore('studio', () => {
       }
 
       const res = await saveProjectToServer(snapshot.id, projectDoc.manifest.revision, snapshot);
+      if (reqSessionId !== activeSessionId || reqProjectId !== projectDoc.id) {
+        addLog('warn', `工程已切换，后台保存结果 (${reqProjectId}) 未写入当前工程`);
+        return;
+      }
       if (res.conflict) {
         addLog('error', `保存冲突 (409): ${res.message}。请先重新加载工程或另存副本`);
         return;
       }
       if (res.detail) {
+        // Update BOTH live doc and preview backup so exiting preview never rolls back server revision!
         projectDoc.manifest.revision = res.detail.currentRevision;
+        if (previewBackupDoc && previewBackupDoc.id === res.detail.id) {
+          previewBackupDoc.manifest.revision = res.detail.currentRevision;
+        }
+        writeLastProjectId(res.detail.id);
         commandStack.markSaved(savingToken);
         refreshSnapshots();
         const stillDirty = commandStack.getSummary().dirty;
@@ -706,7 +818,9 @@ export const useStudioStore = defineStore('studio', () => {
         );
       }
     } catch (e) {
-      addLog('error', e instanceof Error ? e.message : String(e));
+      if (reqSessionId === activeSessionId) {
+        addLog('error', e instanceof Error ? e.message : String(e));
+      }
     }
   }
 
@@ -715,6 +829,8 @@ export const useStudioStore = defineStore('studio', () => {
       addLog('warn', '请在编辑模式且后端在线时执行另存为');
       return;
     }
+    const reqSessionId = activeSessionId;
+    const reqProjectId = projectDoc.id;
     const savingToken = commandStack.getCurrentToken();
     const newId = createId('proj');
     const snapshot = commandStack.createDesignSnapshot(projectDoc);
@@ -725,15 +841,28 @@ export const useStudioStore = defineStore('studio', () => {
 
     try {
       const created = await createProjectOnServer(snapshot);
+      // Session guard: if user switched or reset project while request was in flight, DO NOT hijack new session!
+      if (reqSessionId !== activeSessionId || reqProjectId !== projectDoc.id) {
+        addLog('warn', `副本 ${created.id} 已在后台创建，当前打开的工程 (${projectDoc.id}) 未受影响`);
+        return;
+      }
       projectDoc.id = created.id;
       projectDoc.name = created.name;
       projectDoc.manifest.revision = created.currentRevision;
+      if (previewBackupDoc) {
+        previewBackupDoc.id = created.id;
+        previewBackupDoc.name = created.name;
+        previewBackupDoc.manifest.revision = created.currentRevision;
+      }
       projectOrigin.value = 'server-loaded';
+      writeLastProjectId(created.id);
       commandStack.markSaved(savingToken);
       refreshSnapshots();
       addLog('info', `已另存为新工程 ${created.id} (rev=${created.currentRevision})`);
     } catch (e) {
-      addLog('error', e instanceof Error ? e.message : String(e));
+      if (reqSessionId === activeSessionId) {
+        addLog('error', e instanceof Error ? e.message : String(e));
+      }
     }
   }
 
@@ -775,9 +904,12 @@ export const useStudioStore = defineStore('studio', () => {
     const prevDoc = projectDoc;
     const prevOrigin = projectOrigin.value;
     try {
+      activeSessionId += 1;
       exitPreviewIfActive();
+      runtimeState.clearAll(true);
+      engine2D?.clearAllAlarms();
       const candidate = res.value.project;
-      engine3D?.syncProject(candidate);
+      engine3D?.rebuildFromProject(candidate);
       engine2D?.syncProject(candidate, candidate.settings.activeFloorId);
 
       projectDoc = candidate;
@@ -791,16 +923,19 @@ export const useStudioStore = defineStore('studio', () => {
       syncEngines();
       addLog('info', `已导入离线工程: ${projectDoc.name} (设备=${projectDoc.objects3D.length})`);
     } catch (e) {
-      // Restore previous valid document if rendering sync throws
       projectDoc = prevDoc;
       projectOrigin.value = prevOrigin;
+      engine3D?.rebuildFromProject(prevDoc);
       syncEngines();
       addLog('error', `导入渲染失败，已回滚保留原工程: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 
   function resetSampleProject(): void {
+    activeSessionId += 1;
     exitPreviewIfActive();
+    runtimeState.clearAll(true);
+    engine2D?.clearAllAlarms();
     // Always generate a fresh ID so resetting sample can NEVER overwrite a saved server project!
     projectDoc = createP0SampleProject(createId('proj-sample'));
     projectOrigin.value = 'sample-unsaved';
@@ -810,7 +945,14 @@ export const useStudioStore = defineStore('studio', () => {
     selectedObjectId.value = null;
     syncScriptInputsFromDoc();
     commandStack.clear();
-    syncEngines();
+    if (engine3D) {
+      engine3D.rebuildFromProject(projectDoc);
+      engine3D.applyFloorFilter(activeFloorFilter.value);
+      engine3D.setSelectedObject(null);
+    }
+    engine2D?.syncProject(projectDoc, activeFloor2D.value);
+    engine2D?.setSelectedNode(null);
+    refreshSnapshots();
     addLog('info', `已新建默认 P0 双层三设备样例 (${projectDoc.id}，未保存)`);
   }
 

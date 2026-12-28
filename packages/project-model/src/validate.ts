@@ -12,6 +12,13 @@ export interface ValidatedProjectResult {
   warnings: ValidationIssue[];
 }
 
+const VALID_DEVICE_KINDS = new Set(['camera', 'gate', 'sensor', 'generic']);
+const VALID_SCRIPT_KINDS = new Set(['editor', 'runtime']);
+const VALID_LINKAGE_SOURCES = new Set(['2d', '3d', 'data']);
+const VALID_LINKAGE_TRIGGERS = new Set(['click', 'move', 'alarm']);
+const VALID_LINKAGE_ACTIONS = new Set(['focus-3d', 'focus-2d', 'sync-position', 'apply-alarm-effect']);
+const VALID_PARAM_TYPES = new Set(['color', 'number', 'boolean']);
+
 function compareSemver(a: string, b: string): number {
   const pa = a.split('.').map((n) => Number.parseInt(n, 10));
   const pb = b.split('.').map((n) => Number.parseInt(n, 10));
@@ -23,14 +30,16 @@ function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-function isFiniteVec3(v: unknown): boolean {
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isFiniteVec3(v: unknown, requireNonZero = false): boolean {
   if (!v || typeof v !== 'object') return false;
   const o = v as Record<string, unknown>;
-  return (
-    typeof o.x === 'number' && Number.isFinite(o.x) &&
-    typeof o.y === 'number' && Number.isFinite(o.y) &&
-    typeof o.z === 'number' && Number.isFinite(o.z)
-  );
+  if (!isFiniteNumber(o.x) || !isFiniteNumber(o.y) || !isFiniteNumber(o.z)) return false;
+  if (requireNonZero && (o.x === 0 || o.y === 0 || o.z === 0)) return false;
+  return true;
 }
 
 export function validateProject(doc: unknown): Result<ProjectDocument, ValidationIssue[]> {
@@ -59,6 +68,8 @@ export function validateProjectDetailed(doc: unknown): Result<ValidatedProjectRe
     const fmt = p.manifest.formatVersion;
     if (!fmt || typeof fmt !== 'string') {
       issues.push({ level: 'error', path: 'manifest.formatVersion', message: 'Missing formatVersion' });
+    } else if (!/^\d+\.\d+\.\d+$/.test(fmt)) {
+      issues.push({ level: 'error', path: 'manifest.formatVersion', message: `Invalid semver formatVersion '${fmt}'` });
     } else if (compareSemver(fmt, PROJECT_FORMAT_VERSION) > 0) {
       issues.push({
         level: 'error',
@@ -72,7 +83,7 @@ export function validateProjectDetailed(doc: unknown): Result<ValidatedProjectRe
         message: `Older formatVersion '${fmt}' differs from current '${PROJECT_FORMAT_VERSION}'`
       });
     }
-    if (typeof p.manifest.revision !== 'number' || !Number.isInteger(p.manifest.revision) || p.manifest.revision < 1) {
+    if (!Number.isInteger(p.manifest.revision) || (p.manifest.revision as number) < 1) {
       issues.push({ level: 'error', path: 'manifest.revision', message: 'manifest.revision must be a positive integer' });
     }
   }
@@ -91,11 +102,23 @@ export function validateProjectDetailed(doc: unknown): Result<ValidatedProjectRe
       issues.push({ level: 'error', path: `floors[${i}].id`, message: `Duplicate floor id: ${floor.id}` });
     }
     floorIds.add(floor.id);
-    if (typeof floor.elevation !== 'number' || !Number.isFinite(floor.elevation)) {
+    if (!isFiniteNumber(floor.elevation)) {
       issues.push({ level: 'error', path: `floors[${i}].elevation`, message: 'elevation must be a finite number' });
     }
-    if (typeof floor.scalePxPerMeter !== 'number' || floor.scalePxPerMeter <= 0) {
+    if (!isFiniteNumber(floor.widthMeters) || floor.widthMeters <= 0) {
+      issues.push({ level: 'error', path: `floors[${i}].widthMeters`, message: 'widthMeters must be > 0' });
+    }
+    if (!isFiniteNumber(floor.depthMeters) || floor.depthMeters <= 0) {
+      issues.push({ level: 'error', path: `floors[${i}].depthMeters`, message: 'depthMeters must be > 0' });
+    }
+    if (!floor.origin2D || !isFiniteNumber(floor.origin2D.x) || !isFiniteNumber(floor.origin2D.y)) {
+      issues.push({ level: 'error', path: `floors[${i}].origin2D`, message: 'origin2D must have finite x/y' });
+    }
+    if (!isFiniteNumber(floor.scalePxPerMeter) || floor.scalePxPerMeter <= 0) {
       issues.push({ level: 'error', path: `floors[${i}].scalePxPerMeter`, message: 'scalePxPerMeter must be > 0' });
+    }
+    if (!isFiniteNumber(floor.rotationDeg)) {
+      issues.push({ level: 'error', path: `floors[${i}].rotationDeg`, message: 'rotationDeg must be a finite number' });
     }
   }
 
@@ -112,11 +135,27 @@ export function validateProjectDetailed(doc: unknown): Result<ValidatedProjectRe
       issues.push({ level: 'error', path: `objects3D[${i}].id`, message: `Duplicate object id: ${obj.id}` });
     }
     objIds.add(obj.id);
+    if (!obj.businessId || typeof obj.businessId !== 'string') {
+      issues.push({ level: 'error', path: `objects3D[${i}].businessId`, message: 'Missing businessId' });
+    }
+    if (!VALID_DEVICE_KINDS.has(obj.type)) {
+      issues.push({ level: 'error', path: `objects3D[${i}].type`, message: `Invalid device type: ${String(obj.type)}` });
+    }
     if (!floorIds.has(obj.floorId)) {
       issues.push({ level: 'error', path: `objects3D[${i}].floorId`, message: `Unknown floorId: ${obj.floorId}` });
     }
-    if (!obj.transform || !isFiniteVec3(obj.transform.position)) {
-      issues.push({ level: 'error', path: `objects3D[${i}].transform.position`, message: 'Invalid 3D position vector' });
+    if (!obj.transform) {
+      issues.push({ level: 'error', path: `objects3D[${i}].transform`, message: 'Missing 3D transform' });
+    } else {
+      if (!isFiniteVec3(obj.transform.position)) {
+        issues.push({ level: 'error', path: `objects3D[${i}].transform.position`, message: 'Invalid 3D position vector' });
+      }
+      if (!isFiniteVec3(obj.transform.rotation)) {
+        issues.push({ level: 'error', path: `objects3D[${i}].transform.rotation`, message: 'Invalid 3D rotation vector' });
+      }
+      if (!isFiniteVec3(obj.transform.scale, true)) {
+        issues.push({ level: 'error', path: `objects3D[${i}].transform.scale`, message: 'Invalid 3D scale vector (must be finite non-zero)' });
+      }
     }
     if (!obj.material || typeof obj.material.color !== 'string') {
       issues.push({ level: 'error', path: `objects3D[${i}].material`, message: 'Missing material specification' });
@@ -136,6 +175,12 @@ export function validateProjectDetailed(doc: unknown): Result<ValidatedProjectRe
       issues.push({ level: 'error', path: `nodes2D[${i}].id`, message: `Duplicate node id: ${node.id}` });
     }
     nodeIds.add(node.id);
+    if (!node.businessId || typeof node.businessId !== 'string') {
+      issues.push({ level: 'error', path: `nodes2D[${i}].businessId`, message: 'Missing businessId' });
+    }
+    if (!VALID_DEVICE_KINDS.has(node.type)) {
+      issues.push({ level: 'error', path: `nodes2D[${i}].type`, message: `Invalid node type: ${String(node.type)}` });
+    }
     if (!floorIds.has(node.floorId)) {
       issues.push({ level: 'error', path: `nodes2D[${i}].floorId`, message: `Unknown floorId: ${node.floorId}` });
     }
@@ -146,22 +191,81 @@ export function validateProjectDetailed(doc: unknown): Result<ValidatedProjectRe
         message: `Linked 3D object not found: ${node.linkedObjectId}`
       });
     }
-    if (!node.transform || typeof node.transform.x !== 'number' || typeof node.transform.y !== 'number') {
+    if (
+      !node.transform ||
+      !isFiniteNumber(node.transform.x) ||
+      !isFiniteNumber(node.transform.y) ||
+      !isFiniteNumber(node.transform.rotation) ||
+      !isFiniteNumber(node.transform.width) || node.transform.width <= 0 ||
+      !isFiniteNumber(node.transform.height) || node.transform.height <= 0
+    ) {
       issues.push({ level: 'error', path: `nodes2D[${i}].transform`, message: 'Invalid 2D transform' });
     }
   }
 
   if (!Array.isArray(p.effects)) {
     issues.push({ level: 'error', path: 'effects', message: 'effects must be an array' });
-  }
-  if (!Array.isArray(p.scripts)) {
-    issues.push({ level: 'error', path: 'scripts', message: 'scripts must be an array' });
-  }
-  if (!Array.isArray(p.linkageRules)) {
-    issues.push({ level: 'error', path: 'linkageRules', message: 'linkageRules must be an array' });
+  } else {
+    for (const [i, eff] of p.effects.entries()) {
+      if (!eff || typeof eff.id !== 'string' || !eff.id) {
+        issues.push({ level: 'error', path: `effects[${i}].id`, message: 'Missing effect id' });
+      }
+      if (!eff || typeof eff.vertexShader !== 'string' || typeof eff.fragmentShader !== 'string') {
+        issues.push({ level: 'error', path: `effects[${i}]`, message: 'Effect must include vertexShader and fragmentShader strings' });
+      }
+      if (!eff || !Array.isArray(eff.params)) {
+        issues.push({ level: 'error', path: `effects[${i}].params`, message: 'Effect params must be an array' });
+      } else {
+        for (const [j, param] of eff.params.entries()) {
+          if (!param || typeof param.key !== 'string' || !param.key || !VALID_PARAM_TYPES.has(param.type)) {
+            issues.push({ level: 'error', path: `effects[${i}].params[${j}]`, message: 'Invalid shader param descriptor' });
+          } else if (param.type === 'number' && !isFiniteNumber(param.value)) {
+            issues.push({ level: 'error', path: `effects[${i}].params[${j}].value`, message: 'Number param value must be finite' });
+          }
+        }
+      }
+    }
   }
 
-  // Strict settings check (prevents runtime TypeError on import!)
+  if (!Array.isArray(p.scripts)) {
+    issues.push({ level: 'error', path: 'scripts', message: 'scripts must be an array' });
+  } else {
+    for (const [i, sc] of p.scripts.entries()) {
+      if (!sc || typeof sc.id !== 'string' || !sc.id) {
+        issues.push({ level: 'error', path: `scripts[${i}].id`, message: 'Missing script id' });
+      }
+      if (!sc || !VALID_SCRIPT_KINDS.has(sc.kind)) {
+        issues.push({ level: 'error', path: `scripts[${i}].kind`, message: `Invalid script kind: ${String(sc?.kind)}` });
+      }
+      if (!sc || typeof sc.code !== 'string') {
+        issues.push({ level: 'error', path: `scripts[${i}].code`, message: 'Script code must be a string' });
+      }
+      if (!sc || typeof sc.enabled !== 'boolean') {
+        issues.push({ level: 'error', path: `scripts[${i}].enabled`, message: 'Script enabled must be boolean' });
+      }
+    }
+  }
+
+  if (!Array.isArray(p.linkageRules)) {
+    issues.push({ level: 'error', path: 'linkageRules', message: 'linkageRules must be an array' });
+  } else {
+    for (const [i, rule] of p.linkageRules.entries()) {
+      if (!rule || typeof rule.id !== 'string' || !rule.id) {
+        issues.push({ level: 'error', path: `linkageRules[${i}].id`, message: 'Missing linkage rule id' });
+      }
+      if (
+        !rule ||
+        !VALID_LINKAGE_SOURCES.has(rule.source) ||
+        !VALID_LINKAGE_TRIGGERS.has(rule.trigger) ||
+        !VALID_LINKAGE_ACTIONS.has(rule.action) ||
+        typeof rule.enabled !== 'boolean' ||
+        typeof rule.syncPosition !== 'boolean'
+      ) {
+        issues.push({ level: 'error', path: `linkageRules[${i}]`, message: 'Invalid linkage rule fields' });
+      }
+    }
+  }
+
   if (!p.settings || typeof p.settings !== 'object') {
     issues.push({ level: 'error', path: 'settings', message: 'Missing required settings object' });
   } else {
@@ -179,23 +283,23 @@ export function validateProjectDetailed(doc: unknown): Result<ValidatedProjectRe
         message: 'settings.syncPositionEnabled must be boolean'
       });
     }
-    if (typeof p.settings.positionSyncEpsilon !== 'number' || p.settings.positionSyncEpsilon <= 0) {
+    if (!isFiniteNumber(p.settings.positionSyncEpsilon) || p.settings.positionSyncEpsilon <= 0) {
       issues.push({
         level: 'error',
         path: 'settings.positionSyncEpsilon',
-        message: 'settings.positionSyncEpsilon must be a positive number'
+        message: 'settings.positionSyncEpsilon must be a positive finite number'
       });
     }
     const cam = p.settings.defaultCamera;
     if (
       !cam ||
-      !Array.isArray(cam.position) || cam.position.length !== 3 ||
-      !Array.isArray(cam.target) || cam.target.length !== 3
+      !Array.isArray(cam.position) || cam.position.length !== 3 || !cam.position.every(isFiniteNumber) ||
+      !Array.isArray(cam.target) || cam.target.length !== 3 || !cam.target.every(isFiniteNumber)
     ) {
       issues.push({
         level: 'error',
         path: 'settings.defaultCamera',
-        message: 'settings.defaultCamera must specify position[3] and target[3]'
+        message: 'settings.defaultCamera must specify finite position[3] and target[3]'
       });
     }
   }
