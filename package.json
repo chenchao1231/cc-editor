@@ -1,0 +1,23 @@
+{
+  "name": "cc-3d-editor-threejs",
+  "private": true,
+  "version": "0.1.0-p0",
+  "packageManager": "pnpm@10.21.0",
+  "engines": {
+    "node": ">=24.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @cc-editor/studio dev",
+    "build": "pnpm -r build",
+    "build:studio": "pnpm --filter @cc-editor/studio build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "gen:glb": "node scripts/generate-p0-glb.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

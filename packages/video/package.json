@@ -1,0 +1,17 @@
+{
+  "name": "@cc-editor/video",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@cc-editor/core": "workspace:*",
+    "hls.js": "1.7.5",
+    "mpegts.js": "1.8.2"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

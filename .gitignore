@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+server/target/
+*.tsbuildinfo
+
+# Local runtime data & logs (anchored to root/server so Java src/.../storage/ is tracked!)
+/data/
+/storage/
+/logs/
+/exports/
+/server/data/
+/server/storage/
+/server/logs/
+/server/exports/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# Local secrets & env overrides
+.env
+.env.local
+*.env.local

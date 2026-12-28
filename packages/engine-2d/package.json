@@ -1,0 +1,17 @@
+{
+  "name": "@cc-editor/engine-2d",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@cc-editor/core": "workspace:*",
+    "@cc-editor/project-model": "workspace:*",
+    "konva": "10.14.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

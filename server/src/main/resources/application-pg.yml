@@ -1,0 +1,16 @@
+server:
+  address: 0.0.0.0
+
+spring:
+  datasource:
+    url: ${PG_URL:jdbc:postgresql://127.0.0.1:15432/editor}
+    username: ${PG_USERNAME:editor}
+    password: ${PG_PASSWORD:}
+    driver-class-name: org.postgresql.Driver
+  flyway:
+    enabled: true
+    locations: classpath:db/migration/postgresql
+
+cc:
+  mode: postgresql-server
+  offline-only: false

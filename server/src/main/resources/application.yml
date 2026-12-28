@@ -1,0 +1,16 @@
+spring:
+  application:
+    name: cc-editor-server
+  profiles:
+    default: h2
+  jackson:
+    serialization:
+      indent-output: false
+
+server:
+  port: ${SERVER_PORT:8080}
+
+cc:
+  storage:
+    root: ${CC_STORAGE_DIR:./storage}
+  offline-only: true

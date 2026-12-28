@@ -1,0 +1,20 @@
+{
+  "name": "@cc-editor/engine-3d",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@cc-editor/core": "workspace:*",
+    "@cc-editor/project-model": "workspace:*",
+    "three": "0.188.0"
+  },
+  "devDependencies": {
+    "@types/three": "0.188.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}
